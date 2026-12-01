@@ -121,6 +121,14 @@ export const TransactionsView = ({ onNavigateToPos }) => {
     fetchTransactions();
     fetchStoreSettings();
     loadDrafts();
+
+    const handleDraftAutoSaved = () => {
+      loadDrafts();
+    };
+    window.addEventListener('monesca_draft_autosaved', handleDraftAutoSaved);
+    return () => {
+      window.removeEventListener('monesca_draft_autosaved', handleDraftAutoSaved);
+    };
   }, []);
 
   const fetchStoreSettings = async () => {

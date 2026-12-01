@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import api from '../utils/api';
+import React, { useState, useEffect, useRef } from 'react';
+import api, { API_URL } from '../utils/api';
 import { formatCurrency, formatNumber } from '../utils/bluetoothPrinter';
 import { ThermalReceipt } from '../components/ThermalReceipt';
 import { ExpenseModal } from '../components/ExpenseModal';
@@ -16,6 +16,44 @@ const formatRupiahInput = (val) => {
 const parseRupiahInput = (val) => {
   const cleanNumber = String(val).replace(/\D/g, '');
   return cleanNumber ? Number(cleanNumber) : 0;
+};
+
+// Bangun payload draft yang konsisten untuk simpan manual maupun auto-save
+const buildDraftPayload = ({
+  draftId,
+  customerName,
+  vehiclePlate,
+  vehicleModel,
+  discount,
+  deposit,
+  notes,
+  cart,
+}) => ({
+  draft_id: draftId || undefined,
+  customer_name: (customerName || '').trim() || 'Pelanggan Umum',
+  vehicle_plate: (vehiclePlate || '').trim().toUpperCase() || '',
+  vehicle_model: (vehicleModel || '').trim() || '',
+  discount: Number(discount) || 0,
+  cash_given: Number(deposit) || 0,
+  notes: notes || '',
+  items: (cart || []).map((item) => ({
+    product_id: item.product_id || null,
+    product_name: item.product_name,
+    brand_name: item.brand_name || null,
+    is_service: Boolean(item.is_service),
+    cost_price: Number(item.cost_price || 0),
+    unit_price: Number(item.unit_price || 0),
+    quantity: Number(item.quantity || 1),
+    subtotal: Number(item.subtotal || item.unit_price * item.quantity),
+  })),
+});
+
+const buildDraftSnapshot = (ctx) => {
+  const payload = buildDraftPayload(ctx);
+  return JSON.stringify({
+    ...payload,
+    draft_id: undefined,
+  });
 };
 import { 
   IoSearchOutline, 
@@ -61,6 +99,23 @@ export const PosView = () => {
   const [drafts, setDrafts] = useState([]);
   const [showDraftsModal, setShowDraftsModal] = useState(false);
   const [activeDraftId, setActiveDraftId] = useState(null);
+
+  // Auto-Save & Pengingat Draft
+  const [autoSaveStatus, setAutoSaveStatus] = useState('idle'); // 'idle' | 'pending' | 'saving' | 'saved' | 'error'
+  const [lastAutoSavedAt, setLastAutoSavedAt] = useState(null);
+  const lastSavedSnapshotRef = useRef('');
+  const autoSaveTimerRef = useRef(null);
+  const isCheckingOutRef = useRef(false);
+  const latestDraftContextRef = useRef({
+    activeDraftId: null,
+    cart: [],
+    customerName: 'Pelanggan Umum',
+    vehiclePlate: '',
+    vehicleModel: '',
+    discount: 0,
+    deposit: 0,
+    notes: '',
+  });
 
   // Pencatatan Pengeluaran Operasional / Belanja Bengkel
   const [showExpenseModal, setShowExpenseModal] = useState(false);
@@ -116,6 +171,29 @@ export const PosView = () => {
     }
   };
 
+  // Simpan paksa perubahan draft aktif ke database (digunakan saat pindah tab/keluar/manual)
+  const syncActiveDraftToCloud = async (ctx) => {
+    if (!ctx?.activeDraftId || !ctx?.cart?.length || isCheckingOutRef.current) return false;
+    const payload = buildDraftPayload({ ...ctx, draftId: ctx.activeDraftId });
+    const snapshot = buildDraftSnapshot(ctx);
+    if (snapshot === lastSavedSnapshotRef.current) return true;
+
+    try {
+      setAutoSaveStatus('saving');
+      await api.post('/transactions/drafts', payload);
+      lastSavedSnapshotRef.current = snapshot;
+      setAutoSaveStatus('saved');
+      setLastAutoSavedAt(new Date());
+      fetchDrafts();
+      window.dispatchEvent(new CustomEvent('monesca_draft_autosaved'));
+      return true;
+    } catch (err) {
+      console.error('Auto-save draft gagal:', err);
+      setAutoSaveStatus('error');
+      return false;
+    }
+  };
+
   useEffect(() => {
     fetchBrands();
     fetchStoreSettings();
@@ -125,15 +203,38 @@ export const PosView = () => {
     const interval = setInterval(fetchDrafts, 12000);
 
     // Periksa apakah ada draft yang diminta untuk dibuka dari halaman Riwayat Transaksi
+    let loadedPendingDraft = false;
     try {
       const pendingDraftJson = localStorage.getItem('monesca_active_draft_to_load');
       if (pendingDraftJson) {
         const d = JSON.parse(pendingDraftJson);
         localStorage.removeItem('monesca_active_draft_to_load');
+        loadedPendingDraft = true;
         setTimeout(() => handleLoadDraft(d), 100);
       }
     } catch (e) {
       console.error(e);
+    }
+
+    // Jika tidak membuka draft dari Riwayat, pulihkan keranjang sementara yang belum disimpan
+    if (!loadedPendingDraft) {
+      try {
+        const savedTempCartJson = localStorage.getItem('monesca_pos_unsaved_cart');
+        if (savedTempCartJson) {
+          const temp = JSON.parse(savedTempCartJson);
+          if (temp && Array.isArray(temp.cart) && temp.cart.length > 0) {
+            setCart(temp.cart);
+            setCustomerName(temp.customerName || 'Pelanggan Umum');
+            setVehiclePlate(temp.vehiclePlate || '');
+            setVehicleModel(temp.vehicleModel || '');
+            setDiscount(Number(temp.discount || 0));
+            setDeposit(Number(temp.deposit || 0));
+            setNotes(temp.notes || '');
+          }
+        }
+      } catch (e) {
+        console.error(e);
+      }
     }
 
     const handleCustomLoadDraft = (e) => {
@@ -142,12 +243,137 @@ export const PosView = () => {
       }
     };
 
+    // Proteksi saat menutup/refresh tab browser jika masih ada perubahan draft yang belum selesai tersimpan
+    const handleBeforeUnload = (e) => {
+      const ctx = latestDraftContextRef.current;
+      if (!ctx || isCheckingOutRef.current) return;
+
+      if (ctx.activeDraftId && ctx.cart?.length > 0) {
+        const currentSnapshot = buildDraftSnapshot(ctx);
+        if (currentSnapshot !== lastSavedSnapshotRef.current) {
+          // Upayakan kirim sinkron ke cloud di latar belakang dengan keepalive
+          try {
+            const token = localStorage.getItem('monesca_token');
+            const payload = buildDraftPayload({ ...ctx, draftId: ctx.activeDraftId });
+            fetch(`${API_URL}/transactions/drafts`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                ...(token ? { Authorization: `Bearer ${token}` } : {}),
+              },
+              body: JSON.stringify(payload),
+              keepalive: true,
+            }).catch(() => {});
+          } catch (_) {}
+
+          e.preventDefault();
+          e.returnValue = '';
+        }
+      }
+    };
+
     window.addEventListener('monesca_load_draft', handleCustomLoadDraft);
+    window.addEventListener('beforeunload', handleBeforeUnload);
+
     return () => {
       clearInterval(interval);
       window.removeEventListener('monesca_load_draft', handleCustomLoadDraft);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+      }
+
+      // Saat berpindah menu (komponen unmount), otomatis flush pembaruan draft yang belum tersimpan!
+      const ctx = latestDraftContextRef.current;
+      if (ctx?.activeDraftId && ctx?.cart?.length > 0 && !isCheckingOutRef.current) {
+        const currentSnapshot = buildDraftSnapshot(ctx);
+        if (currentSnapshot !== lastSavedSnapshotRef.current) {
+          const payload = buildDraftPayload({ ...ctx, draftId: ctx.activeDraftId });
+          api.post('/transactions/drafts', payload)
+            .then(() => {
+              lastSavedSnapshotRef.current = currentSnapshot;
+              window.dispatchEvent(new CustomEvent('monesca_draft_autosaved'));
+            })
+            .catch(() => {});
+        }
+      }
     };
   }, []);
+
+  // Effect Auto-Save Otomatis setiap kali data pada Mode Antrean Draft berubah
+  useEffect(() => {
+    const ctx = {
+      activeDraftId,
+      cart,
+      customerName,
+      vehiclePlate,
+      vehicleModel,
+      discount,
+      deposit,
+      notes,
+    };
+    latestDraftContextRef.current = ctx;
+
+    // Jika bukan mode edit antrean draft, simpan cadangan sementara keranjang baru di localStorage
+    if (!activeDraftId) {
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+      setAutoSaveStatus('idle');
+      try {
+        if (cart.length > 0) {
+          localStorage.setItem('monesca_pos_unsaved_cart', JSON.stringify({
+            cart,
+            customerName,
+            vehiclePlate,
+            vehicleModel,
+            discount,
+            deposit,
+            notes,
+          }));
+        } else {
+          localStorage.removeItem('monesca_pos_unsaved_cart');
+        }
+      } catch (_) {}
+      return;
+    }
+
+    // Jika mode antrean draft aktif, hapus cadangan keranjang non-draft
+    try {
+      localStorage.removeItem('monesca_pos_unsaved_cart');
+    } catch (_) {}
+
+    if (cart.length === 0 || isCheckingOutRef.current) {
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+      return;
+    }
+
+    const currentSnapshot = buildDraftSnapshot(ctx);
+    if (currentSnapshot === lastSavedSnapshotRef.current) {
+      return;
+    }
+
+    // Tandai menunggu simpan otomatis & jadwalkan penyimpanan 1 detik setelah user selesai mengetik
+    setAutoSaveStatus('pending');
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+    }
+
+    autoSaveTimerRef.current = setTimeout(() => {
+      syncActiveDraftToCloud(ctx);
+    }, 1000);
+
+    return () => {
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+      }
+    };
+  }, [activeDraftId, cart, customerName, vehiclePlate, vehicleModel, discount, deposit, notes]);
 
   useEffect(() => {
     fetchProducts();
@@ -198,28 +424,25 @@ export const PosView = () => {
       return;
     }
 
-    const draftPayload = {
-      draft_id: activeDraftId || undefined,
-      customer_name: customerName.trim() || 'Pelanggan Umum',
-      vehicle_plate: vehiclePlate.trim().toUpperCase() || '',
-      vehicle_model: vehicleModel.trim() || '',
-      discount: Number(discount) || 0,
-      cash_given: Number(deposit || 0),
-      notes: notes || '',
-      items: cart.map((item) => ({
-        product_id: item.product_id || null,
-        product_name: item.product_name,
-        brand_name: item.brand_name || null,
-        is_service: Boolean(item.is_service),
-        cost_price: Number(item.cost_price || 0),
-        unit_price: Number(item.unit_price || 0),
-        quantity: Number(item.quantity || 1),
-        subtotal: Number(item.subtotal || item.unit_price * item.quantity),
-      })),
-    };
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+
+    const draftPayload = buildDraftPayload({
+      draftId: activeDraftId,
+      customerName,
+      vehiclePlate,
+      vehicleModel,
+      discount,
+      deposit,
+      notes,
+      cart,
+    });
 
     try {
       setProcessingOrder(true);
+      setAutoSaveStatus('saving');
       await api.post('/transactions/drafts', draftPayload);
 
       // Refresh data draft dari database cloud Supabase
@@ -227,6 +450,13 @@ export const PosView = () => {
 
       // JANGAN LAKUKAN PRINT! (Draft masuk ke antrean database tanpa popup cetak)
       // Reset keranjang untuk melayani konsumen lain
+      lastSavedSnapshotRef.current = '';
+      setAutoSaveStatus('idle');
+      setLastAutoSavedAt(null);
+      try {
+        localStorage.removeItem('monesca_pos_unsaved_cart');
+      } catch (_) {}
+
       setCart([]);
       setVehiclePlate('');
       setVehicleModel('');
@@ -243,6 +473,7 @@ export const PosView = () => {
       alert(`✓ Motor ${plateLabel}${depositLabel} berhasil disimpan ke database cloud! Antrean ini otomatis muncul di laptop owner & laptop kasir.`);
     } catch (err) {
       console.error('Gagal menyimpan draft:', err);
+      setAutoSaveStatus('error');
       alert(err.response?.data?.message || 'Gagal menyimpan draft ke database');
     } finally {
       setProcessingOrder(false);
@@ -250,11 +481,20 @@ export const PosView = () => {
   };
 
   const handleLoadDraft = (draft) => {
-    if (cart.length > 0) {
+    if (cart.length > 0 && !activeDraftId) {
       const ok = window.confirm(
         'Keranjang saat ini masih berisi item. Apakah ingin menimpanya dengan antrean motor ini?'
       );
       if (!ok) return;
+    } else if (cart.length > 0 && activeDraftId && (draft.id || draft.draft_id) !== activeDraftId) {
+      const ok = window.confirm(
+        'Beralih ke antrean motor lain? Perubahan pada antrean sebelumnya akan tetap tersimpan otomatis.'
+      );
+      if (!ok) return;
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+      }
+      syncActiveDraftToCloud(latestDraftContextRef.current);
     }
 
     const loadedItems = (draft.items || []).map((it) => ({
@@ -271,15 +511,44 @@ export const PosView = () => {
       is_manual: !it.product_id,
     }));
 
+    const loadedPlate = draft.vehicle_plate || '';
+    const loadedModel = draft.vehicle_model || '';
+    const loadedCustomer = draft.customer_name || 'Pelanggan Umum';
+    const loadedDiscount = Number(draft.discount || 0);
+    const loadedDeposit = Number(draft.cash_given || 0);
+    const loadedNotes = draft.notes || '';
+    const loadedDraftId = draft.id || draft.draft_id;
+
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+
+    lastSavedSnapshotRef.current = buildDraftSnapshot({
+      customerName: loadedCustomer,
+      vehiclePlate: loadedPlate,
+      vehicleModel: loadedModel,
+      discount: loadedDiscount,
+      deposit: loadedDeposit,
+      notes: loadedNotes,
+      cart: loadedItems,
+    });
+
+    try {
+      localStorage.removeItem('monesca_pos_unsaved_cart');
+    } catch (_) {}
+
     setCart(loadedItems);
-    setVehiclePlate(draft.vehicle_plate || '');
-    setVehicleModel(draft.vehicle_model || '');
-    setCustomerName(draft.customer_name || 'Pelanggan Umum');
-    setDiscount(Number(draft.discount || 0));
-    setDeposit(Number(draft.cash_given || 0));
+    setVehiclePlate(loadedPlate);
+    setVehicleModel(loadedModel);
+    setCustomerName(loadedCustomer);
+    setDiscount(loadedDiscount);
+    setDeposit(loadedDeposit);
     setCashGiven('');
-    setNotes(draft.notes || '');
-    setActiveDraftId(draft.id || draft.draft_id);
+    setNotes(loadedNotes);
+    setActiveDraftId(loadedDraftId);
+    setAutoSaveStatus('saved');
+    setLastAutoSavedAt(draft.updated_at || draft.created_at || new Date());
     setShowDraftsModal(false);
     setMobileTab('cart');
   };
@@ -290,6 +559,9 @@ export const PosView = () => {
         await api.delete(`/transactions/drafts/${draftId}`);
         await fetchDrafts();
         if (activeDraftId === draftId) {
+          if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
+          lastSavedSnapshotRef.current = '';
+          setAutoSaveStatus('idle');
           setActiveDraftId(null);
         }
       } catch (err) {
@@ -330,6 +602,12 @@ export const PosView = () => {
       }
     }
 
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    isCheckingOutRef.current = true;
+
     try {
       setProcessingOrder(true);
       setErrorMessage(null);
@@ -368,6 +646,12 @@ export const PosView = () => {
 
       // Segarkan daftar draft dari database cloud
       await fetchDrafts();
+      lastSavedSnapshotRef.current = '';
+      setAutoSaveStatus('idle');
+      setLastAutoSavedAt(null);
+      try {
+        localStorage.removeItem('monesca_pos_unsaved_cart');
+      } catch (_) {}
       setActiveDraftId(null);
 
       // Bersihkan keranjang kasir
@@ -391,6 +675,7 @@ export const PosView = () => {
       console.error(err);
       setErrorMessage(err.response?.data?.message || 'Gagal memproses transaksi kasir');
     } finally {
+      isCheckingOutRef.current = false;
       setProcessingOrder(false);
     }
   };
@@ -507,6 +792,42 @@ export const PosView = () => {
     }
   };
 
+  // Keluar dari mode edit antrean draft (pastikan perubahan tertunda ikut tersimpan lebih dulu)
+  const handleExitDraftMode = async () => {
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+
+    const ctx = latestDraftContextRef.current;
+    const hasPending = ctx?.activeDraftId && ctx?.cart?.length > 0 && buildDraftSnapshot(ctx) !== lastSavedSnapshotRef.current;
+
+    if (hasPending) {
+      await syncActiveDraftToCloud(ctx);
+    }
+
+    if (!window.confirm('Keluar dari mode antrean motor ini?\n(Seluruh data terbaru pada antrean sudah tersimpan otomatis di database.)')) {
+      return;
+    }
+
+    lastSavedSnapshotRef.current = '';
+    setAutoSaveStatus('idle');
+    setLastAutoSavedAt(null);
+    setCart([]);
+    setActiveDraftId(null);
+    setDeposit(0);
+    setCashGiven('');
+    setVehiclePlate('');
+    setVehicleModel('');
+    setCustomerName('Pelanggan Umum');
+    setDiscount(0);
+    setNotes('');
+  };
+
+  const formattedAutoSaveTime = lastAutoSavedAt
+    ? new Date(lastAutoSavedAt).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })
+    : '';
+
   // Reusable Faktur Kasir Component
   const renderFakturKasir = () => (
     <div className="cart-panel">
@@ -551,6 +872,13 @@ export const PosView = () => {
             <button
               onClick={() => {
                 if (window.confirm('Kosongkan keranjang faktur saat ini?')) {
+                  if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
+                  lastSavedSnapshotRef.current = '';
+                  setAutoSaveStatus('idle');
+                  setLastAutoSavedAt(null);
+                  try {
+                    localStorage.removeItem('monesca_pos_unsaved_cart');
+                  } catch (_) {}
                   setCart([]);
                   setActiveDraftId(null);
                   setDeposit(0);
@@ -954,8 +1282,60 @@ export const PosView = () => {
             )}
           </div>
 
+          {/* Status Auto-Save & Pengingat Draft */}
+          {activeDraftId ? (
+            <div style={{
+              marginTop: '0.45rem',
+              padding: '0.4rem 0.65rem',
+              borderRadius: '6px',
+              fontSize: '0.73rem',
+              fontWeight: 700,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '0.35rem',
+              background: autoSaveStatus === 'error'
+                ? 'rgba(239, 68, 68, 0.14)'
+                : autoSaveStatus === 'pending' || autoSaveStatus === 'saving'
+                  ? 'rgba(245, 158, 11, 0.14)'
+                  : 'rgba(16, 185, 129, 0.12)',
+              border: `1px solid ${
+                autoSaveStatus === 'error'
+                  ? 'rgba(239, 68, 68, 0.4)'
+                  : autoSaveStatus === 'pending' || autoSaveStatus === 'saving'
+                    ? 'rgba(245, 158, 11, 0.45)'
+                    : 'rgba(16, 185, 129, 0.35)'
+              }`,
+              color: autoSaveStatus === 'error'
+                ? '#fca5a5'
+                : autoSaveStatus === 'pending' || autoSaveStatus === 'saving'
+                  ? '#fde047'
+                  : '#34d399',
+            }}>
+              <span>
+                {autoSaveStatus === 'pending' && '⏳ Sedang mengetik — otomatis tersimpan...'}
+                {autoSaveStatus === 'saving' && '🔄 Menyimpan otomatis ke cloud...'}
+                {autoSaveStatus === 'saved' && `☁️ Perubahan otomatis tersimpan${formattedAutoSaveTime ? ` (${formattedAutoSaveTime})` : ''}`}
+                {autoSaveStatus === 'error' && '⚠️ Gagal simpan otomatis — klik Perbarui di bawah!'}
+              </span>
+            </div>
+          ) : (vehiclePlate.trim() || vehicleModel.trim() || depositNum > 0) && (
+            <div style={{
+              marginTop: '0.45rem',
+              padding: '0.4rem 0.65rem',
+              borderRadius: '6px',
+              fontSize: '0.72rem',
+              fontWeight: 600,
+              background: 'rgba(245, 158, 11, 0.12)',
+              border: '1px dashed rgba(245, 158, 11, 0.45)',
+              color: '#fbbf24',
+            }}>
+              🔔 Pengingat: Motor ini belum masuk antrean. Klik <strong>Simpan sebagai Draft</strong> di bawah jika motor ditinggal!
+            </div>
+          )}
+
           {/* Tombol Simpan Draft Motor Ditinggal (Tanpa Cetak) */}
-          <div style={{ marginTop: '0.45rem' }}>
+          <div style={{ marginTop: '0.4rem' }}>
             <button
               type="button"
               onClick={handleSaveDraft}
@@ -963,8 +1343,12 @@ export const PosView = () => {
               style={{
                 width: '100%',
                 padding: '0.65rem 0.75rem',
-                background: 'rgba(245, 158, 11, 0.12)',
-                border: '1px solid #f59e0b',
+                background: activeDraftId && (autoSaveStatus === 'pending' || autoSaveStatus === 'error')
+                  ? 'rgba(245, 158, 11, 0.28)'
+                  : 'rgba(245, 158, 11, 0.12)',
+                border: activeDraftId && (autoSaveStatus === 'pending' || autoSaveStatus === 'error')
+                  ? '2px solid #fbbf24'
+                  : '1px solid #f59e0b',
                 color: '#fbbf24',
                 borderRadius: '8px',
                 fontWeight: 700,
@@ -975,11 +1359,11 @@ export const PosView = () => {
                 gap: '0.45rem',
                 cursor: 'pointer',
               }}
-              title="Simpan motor yang ditinggal ke riwayat antrean tanpa mencetak"
+              title="Simpan pembaruan antrean draft dan bersihkan faktur untuk melayani motor berikutnya"
             >
               <IoTimeOutline size={17} />
               <span>
-                {activeDraftId ? 'Perbarui Antrean Draft' : 'Simpan sebagai Draft (Motor Ditinggal)'}
+                {activeDraftId ? 'Perbarui & Selesai Edit Draft' : 'Simpan sebagai Draft (Motor Ditinggal)'}
                 {deposit > 0 ? ` • DP ${formatNumber(deposit)}` : ''}
               </span>
             </button>
@@ -1132,13 +1516,42 @@ export const PosView = () => {
               flexWrap: 'wrap',
               gap: '0.5rem'
             }}>
-              <div>
-                <strong>🛵 Mode Antrean Motor:</strong> {vehiclePlate || 'Tanpa Plat'} {vehicleModel ? `(${vehicleModel})` : ''} - {customerName}
+              <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '6px' }}>
+                <strong>🛵 Mode Antrean Motor:</strong>
+                <span>{vehiclePlate || 'Tanpa Plat'} {vehicleModel ? `(${vehicleModel})` : ''} - {customerName}</span>
                 {depositNum > 0 && (
-                  <span style={{ marginLeft: '8px', background: 'rgba(16, 185, 129, 0.2)', color: '#34d399', padding: '2px 7px', borderRadius: '4px', fontWeight: 700, border: '1px solid rgba(16, 185, 129, 0.3)' }}>
+                  <span style={{ background: 'rgba(16, 185, 129, 0.2)', color: '#34d399', padding: '2px 7px', borderRadius: '4px', fontWeight: 700, border: '1px solid rgba(16, 185, 129, 0.3)', fontSize: '0.75rem' }}>
                     💰 Sudah Titip DP: {formatCurrency(depositNum)} (Sisa: {formatCurrency(remainingDue)})
                   </span>
                 )}
+                <span style={{
+                  padding: '2px 7px',
+                  borderRadius: '4px',
+                  fontSize: '0.72rem',
+                  fontWeight: 700,
+                  background: autoSaveStatus === 'error'
+                    ? 'rgba(239, 68, 68, 0.2)'
+                    : autoSaveStatus === 'pending' || autoSaveStatus === 'saving'
+                      ? 'rgba(245, 158, 11, 0.25)'
+                      : 'rgba(16, 185, 129, 0.18)',
+                  color: autoSaveStatus === 'error'
+                    ? '#fca5a5'
+                    : autoSaveStatus === 'pending' || autoSaveStatus === 'saving'
+                      ? '#fde047'
+                      : '#34d399',
+                  border: `1px solid ${
+                    autoSaveStatus === 'error'
+                      ? 'rgba(239, 68, 68, 0.4)'
+                      : autoSaveStatus === 'pending' || autoSaveStatus === 'saving'
+                        ? 'rgba(245, 158, 11, 0.45)'
+                        : 'rgba(16, 185, 129, 0.35)'
+                  }`,
+                }}>
+                  {autoSaveStatus === 'pending' && '⏳ Menyimpan otomatis...'}
+                  {autoSaveStatus === 'saving' && '🔄 Sinkron ke cloud...'}
+                  {autoSaveStatus === 'saved' && `☁️ Auto-Save Aktif${formattedAutoSaveTime ? ` (${formattedAutoSaveTime})` : ''}`}
+                  {autoSaveStatus === 'error' && '⚠️ Gagal Auto-Save'}
+                </span>
               </div>
               <div style={{ display: 'flex', gap: '0.4rem' }}>
                 <button
@@ -1157,23 +1570,13 @@ export const PosView = () => {
                     alignItems: 'center',
                     gap: '3px'
                   }}
-                  title="Simpan pembaruan draft tanpa mencetak"
+                  title="Simpan pembaruan draft dan bersihkan kasir"
                 >
                   <IoSaveOutline /> Simpan Update Draft
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    if (window.confirm('Keluar dari mode pengerjaan antrean ini tanpa mengubah draft?')) {
-                      setCart([]);
-                      setActiveDraftId(null);
-                      setDeposit(0);
-                      setCashGiven('');
-                      setVehiclePlate('');
-                      setVehicleModel('');
-                      setCustomerName('Pelanggan Umum');
-                    }
-                  }}
+                  onClick={handleExitDraftMode}
                   style={{
                     background: 'transparent',
                     color: '#fca5a5',
