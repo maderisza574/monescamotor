@@ -101,8 +101,10 @@ export const TransactionsView = ({ onNavigateToPos }) => {
   const now = new Date();
   const currentParts = getLocalDateParts(now);
 
-  // Filter periode: 'all', 'drafts', 'today', 'month', 'year', 'custom_date', 'custom_month'
+  // Filter periode: 'all', 'today', 'month', 'year', 'custom_date', 'custom_month'
   const [periodFilter, setPeriodFilter] = useState('all');
+  // Filter jenis catatan: 'all', 'sales', 'drafts', 'expenses'
+  const [typeFilter, setTypeFilter] = useState('all');
   const [customDate, setCustomDate] = useState(currentParts.dateString);
   const [customMonth, setCustomMonth] = useState(currentParts.monthString);
 
@@ -367,14 +369,8 @@ export const TransactionsView = ({ onNavigateToPos }) => {
     return timeB - timeA;
   });
 
-  // Filter berdasarkan Periode / Mode
-  const periodFilteredTx = combinedList.filter((t) => {
-    if (periodFilter === 'drafts') {
-      return Boolean(t.is_draft);
-    }
-    if (periodFilter === 'expenses') {
-      return Boolean(t.is_expense);
-    }
+  // 1. Filter berdasarkan Periode Waktu (Hari Ini, Bulan Ini, Tahun Ini, Tgl/Bln Pilihan, Semua)
+  const timeFilteredTx = combinedList.filter((t) => {
     const p = getLocalDateParts(t.created_at);
     if (periodFilter === 'today') {
       return p.year === currentParts.year && p.month === currentParts.month && p.date === currentParts.date;
@@ -391,11 +387,24 @@ export const TransactionsView = ({ onNavigateToPos }) => {
     if (periodFilter === 'custom_month') {
       return p.monthString === customMonth;
     }
-    return true; // 'all' (semua transaksi selesai + draft + pengeluaran)
+    return true; // 'all'
   });
 
-  // Filter pencarian teks
-  const finalFilteredTx = periodFilteredTx.filter((t) => {
+  // Hitung jumlah per jenis pada periode aktif
+  const timeFilteredSalesCount = timeFilteredTx.filter((t) => !t.is_draft && !t.is_expense).length;
+  const timeFilteredDraftsCount = timeFilteredTx.filter((t) => t.is_draft).length;
+  const timeFilteredExpensesCount = timeFilteredTx.filter((t) => t.is_expense).length;
+
+  // 2. Filter berdasarkan Jenis Catatan (Semua, Penjualan, Draft Motor, Pengeluaran)
+  const typeFilteredTx = timeFilteredTx.filter((t) => {
+    if (typeFilter === 'drafts') return Boolean(t.is_draft);
+    if (typeFilter === 'expenses') return Boolean(t.is_expense);
+    if (typeFilter === 'sales') return !t.is_draft && !t.is_expense;
+    return true;
+  });
+
+  // 3. Filter pencarian teks
+  const finalFilteredTx = typeFilteredTx.filter((t) => {
     if (!search.trim()) return true;
     const query = search.toLowerCase();
     return (
@@ -407,13 +416,11 @@ export const TransactionsView = ({ onNavigateToPos }) => {
     );
   });
 
-  // Statistik Omzet & Laba Terpilih
-  const currentPeriodStats = computeProfitStats(periodFilteredTx);
+  // Statistik Omzet, Pengeluaran & Laba Terpilih (mengikuti periode waktu aktif)
+  const currentPeriodStats = computeProfitStats(timeFilteredTx);
   const currentPeriodOmzet = currentPeriodStats.omzet;
 
   const getPeriodLabel = () => {
-    if (periodFilter === 'drafts') return `Khusus Draft Antrean Motor (${safeDrafts.length})`;
-    if (periodFilter === 'expenses') return `Khusus Pengeluaran Bengkel (${expenseTransactions.length})`;
     if (periodFilter === 'today') return `Hari Ini (${currentParts.date} ${MONTH_NAMES[currentParts.month]} ${currentParts.year})`;
     if (periodFilter === 'month') return `Bulan Ini (${MONTH_NAMES[currentParts.month]} ${currentParts.year})`;
     if (periodFilter === 'year') return `Tahun Ini (${currentParts.year})`;
@@ -425,7 +432,14 @@ export const TransactionsView = ({ onNavigateToPos }) => {
       const [y, m] = customMonth.split('-');
       return `Bulan ${MONTH_NAMES[Number(m) - 1]} ${y}`;
     }
-    return 'Semua Data & Draft';
+    return 'Semua Waktu';
+  };
+
+  const getTypeLabel = () => {
+    if (typeFilter === 'drafts') return 'Khusus Draft Motor';
+    if (typeFilter === 'expenses') return 'Khusus Pengeluaran';
+    if (typeFilter === 'sales') return 'Khusus Penjualan';
+    return 'Semua Data';
   };
 
   return (
@@ -478,10 +492,17 @@ export const TransactionsView = ({ onNavigateToPos }) => {
             </div>
             <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', display: 'flex', justifyContent: 'space-between', marginBottom: '0.5rem' }}>
               <span>{currentParts.date} {MONTH_NAMES[currentParts.month]}</span>
-              <span style={{ color: '#93c5fd', fontWeight: 600 }}>{todayTx.length} Transaksi</span>
+              <span style={{ color: '#93c5fd', fontWeight: 600 }}>
+                {todayTx.filter(t => !t.is_expense).length} Transaksi
+                {todayTx.some(t => t.is_expense) && (
+                  <span style={{ color: '#f87171', marginLeft: '4px' }}>
+                    • {todayTx.filter(t => t.is_expense).length} Keluar
+                  </span>
+                )}
+              </span>
             </div>
 
-            {/* Pemisahan Keuntungan Jasa vs Sparepart Hari Ini */}
+            {/* Pemisahan Keuntungan Jasa, Sparepart & Pengeluaran Hari Ini */}
             <div style={{
               display: 'flex',
               flexDirection: 'column',
@@ -501,6 +522,12 @@ export const TransactionsView = ({ onNavigateToPos }) => {
               <div style={{ display: 'flex', justifyContent: 'space-between', color: '#38bdf8' }}>
                 <span>📦 Keuntungan Part:</span>
                 <span style={{ fontFamily: 'var(--font-mono)' }}>{formatCurrency(todayStats.profitSparepart)}</span>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', color: '#f87171' }}>
+                <span>💸 Pengeluaran:</span>
+                <span style={{ fontFamily: 'var(--font-mono)' }}>
+                  {todayStats.totalPengeluaran > 0 ? `- ${formatCurrency(todayStats.totalPengeluaran)}` : formatCurrency(0)}
+                </span>
               </div>
             </div>
           </div>
@@ -545,10 +572,17 @@ export const TransactionsView = ({ onNavigateToPos }) => {
             </div>
             <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', display: 'flex', justifyContent: 'space-between', marginBottom: '0.5rem' }}>
               <span>{MONTH_NAMES[currentParts.month]} {currentParts.year}</span>
-              <span style={{ color: '#6ee7b7', fontWeight: 600 }}>{monthTx.length} Transaksi</span>
+              <span style={{ color: '#6ee7b7', fontWeight: 600 }}>
+                {monthTx.filter(t => !t.is_expense).length} Transaksi
+                {monthTx.some(t => t.is_expense) && (
+                  <span style={{ color: '#f87171', marginLeft: '4px' }}>
+                    • {monthTx.filter(t => t.is_expense).length} Keluar
+                  </span>
+                )}
+              </span>
             </div>
 
-            {/* Pemisahan Keuntungan Jasa vs Sparepart Bulan Ini */}
+            {/* Pemisahan Keuntungan Jasa, Sparepart & Pengeluaran Bulan Ini */}
             <div style={{
               display: 'flex',
               flexDirection: 'column',
@@ -568,6 +602,12 @@ export const TransactionsView = ({ onNavigateToPos }) => {
               <div style={{ display: 'flex', justifyContent: 'space-between', color: '#38bdf8' }}>
                 <span>📦 Keuntungan Part:</span>
                 <span style={{ fontFamily: 'var(--font-mono)' }}>{formatCurrency(monthStats.profitSparepart)}</span>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', color: '#f87171' }}>
+                <span>💸 Pengeluaran:</span>
+                <span style={{ fontFamily: 'var(--font-mono)' }}>
+                  {monthStats.totalPengeluaran > 0 ? `- ${formatCurrency(monthStats.totalPengeluaran)}` : formatCurrency(0)}
+                </span>
               </div>
             </div>
           </div>
@@ -612,10 +652,17 @@ export const TransactionsView = ({ onNavigateToPos }) => {
             </div>
             <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', display: 'flex', justifyContent: 'space-between', marginBottom: '0.5rem' }}>
               <span>Tahun {currentParts.year}</span>
-              <span style={{ color: '#c4b5fd', fontWeight: 600 }}>{yearTx.length} Transaksi</span>
+              <span style={{ color: '#c4b5fd', fontWeight: 600 }}>
+                {yearTx.filter(t => !t.is_expense).length} Transaksi
+                {yearTx.some(t => t.is_expense) && (
+                  <span style={{ color: '#f87171', marginLeft: '4px' }}>
+                    • {yearTx.filter(t => t.is_expense).length} Keluar
+                  </span>
+                )}
+              </span>
             </div>
 
-            {/* Pemisahan Keuntungan Jasa vs Sparepart Tahun Ini */}
+            {/* Pemisahan Keuntungan Jasa, Sparepart & Pengeluaran Tahun Ini */}
             <div style={{
               display: 'flex',
               flexDirection: 'column',
@@ -635,6 +682,12 @@ export const TransactionsView = ({ onNavigateToPos }) => {
               <div style={{ display: 'flex', justifyContent: 'space-between', color: '#38bdf8' }}>
                 <span>📦 Keuntungan Part:</span>
                 <span style={{ fontFamily: 'var(--font-mono)' }}>{formatCurrency(yearStats.profitSparepart)}</span>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', color: '#f87171' }}>
+                <span>💸 Pengeluaran:</span>
+                <span style={{ fontFamily: 'var(--font-mono)' }}>
+                  {yearStats.totalPengeluaran > 0 ? `- ${formatCurrency(yearStats.totalPengeluaran)}` : formatCurrency(0)}
+                </span>
               </div>
             </div>
           </div>
@@ -673,9 +726,9 @@ export const TransactionsView = ({ onNavigateToPos }) => {
               Riwayat Transaksi & Antrean
             </h3>
             <p style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>
-              Menampilkan {finalFilteredTx.length} catatan ({getPeriodLabel()})
+              Menampilkan {finalFilteredTx.length} catatan ({getPeriodLabel()}{typeFilter !== 'all' ? ` • ${getTypeLabel()}` : ''})
               {safeDrafts.length > 0 && <span style={{ color: '#fbbf24', marginLeft: '6px', fontWeight: 700 }}>• {safeDrafts.length} motor dalam pengerjaan (Draft)</span>}
-              {expenseTransactions.length > 0 && <span style={{ color: '#f87171', marginLeft: '6px', fontWeight: 700 }}>• {expenseTransactions.length} pengeluaran</span>}
+              {timeFilteredExpensesCount > 0 && <span style={{ color: '#f87171', marginLeft: '6px', fontWeight: 700 }}>• {timeFilteredExpensesCount} pengeluaran</span>}
             </p>
           </div>
         </div>
@@ -694,22 +747,28 @@ export const TransactionsView = ({ onNavigateToPos }) => {
               {isSuperAdmin ? `OMZET PENJUALAN` : 'STATUS DATA'}
             </div>
             <div style={{ fontSize: '1.35rem', fontWeight: 800, color: '#34d399', fontFamily: 'var(--font-mono)' }}>
-              {isSuperAdmin ? formatCurrency(currentPeriodStats.omzet) : `${completedTransactions.length} Transaksi Lunas`}
+              {isSuperAdmin ? formatCurrency(currentPeriodStats.omzet) : `${timeFilteredSalesCount} Transaksi Lunas`}
             </div>
             <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>
               {getPeriodLabel()}
             </div>
           </div>
 
-          {/* KOTAK TOTAL PENGELUARAN BENGKEL */}
-          <div style={{
-            background: 'rgba(239, 68, 68, 0.08)',
-            border: '1px solid rgba(239, 68, 68, 0.3)',
-            padding: '0.65rem 1.15rem',
-            borderRadius: '10px',
-            textAlign: 'right',
-            minWidth: '180px'
-          }}>
+          {/* KOTAK TOTAL PENGELUARAN BENGKEL (Klik untuk filter Khusus Pengeluaran pada periode aktif) */}
+          <div
+            onClick={() => setTypeFilter(typeFilter === 'expenses' ? 'all' : 'expenses')}
+            style={{
+              background: typeFilter === 'expenses' ? 'rgba(239, 68, 68, 0.18)' : 'rgba(239, 68, 68, 0.08)',
+              border: typeFilter === 'expenses' ? '2px solid #ef4444' : '1px solid rgba(239, 68, 68, 0.3)',
+              padding: '0.65rem 1.15rem',
+              borderRadius: '10px',
+              textAlign: 'right',
+              minWidth: '180px',
+              cursor: 'pointer',
+              transition: 'all 0.15s'
+            }}
+            title="Klik untuk fokus menampilkan daftar pengeluaran pada periode ini"
+          >
             <div style={{ fontSize: '0.7rem', color: '#fca5a5', textTransform: 'uppercase', fontWeight: 700, letterSpacing: '0.5px' }}>
               TOTAL PENGELUARAN
             </div>
@@ -717,7 +776,7 @@ export const TransactionsView = ({ onNavigateToPos }) => {
               {formatCurrency(currentPeriodStats.totalPengeluaran)}
             </div>
             <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>
-              Makan/Minum & Bengkel
+              {getPeriodLabel()} • {timeFilteredExpensesCount} Catatan
             </div>
           </div>
 
@@ -872,7 +931,7 @@ export const TransactionsView = ({ onNavigateToPos }) => {
         </div>
       )}
 
-      {/* FILTER BAR PERIODE, DRAFT & PENCARIAN */}
+      {/* FILTER BAR PERIODE, JENIS CATATAN & PENCARIAN */}
       <div style={{
         background: 'var(--bg-card)',
         border: '1px solid var(--border-color)',
@@ -880,288 +939,358 @@ export const TransactionsView = ({ onNavigateToPos }) => {
         padding: '0.85rem 1rem',
         marginBottom: '1.25rem',
         display: 'flex',
-        flexWrap: 'wrap',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        gap: '0.85rem',
+        flexDirection: 'column',
+        gap: '0.75rem',
       }}>
-        {/* TOMBOL-TOMBOL FILTER CEPAT */}
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.4rem' }}>
-          <span style={{ fontSize: '0.8rem', color: 'var(--text-dim)', display: 'flex', alignItems: 'center', gap: '4px', marginRight: '4px' }}>
-            <IoFilterOutline /> Filter:
-          </span>
+        {/* BARIS 1: FILTER PERIODE WAKTU + PENCARIAN & AKSI */}
+        <div style={{
+          display: 'flex',
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '0.75rem',
+        }}>
+          {/* TOMBOL-TOMBOL PERIODE WAKTU */}
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.4rem' }}>
+            <span style={{ fontSize: '0.8rem', color: 'var(--text-dim)', display: 'flex', alignItems: 'center', gap: '4px', marginRight: '4px' }}>
+              <IoCalendarOutline /> Periode:
+            </span>
 
-          <button
-            type="button"
-            onClick={() => setPeriodFilter('all')}
-            style={{
-              padding: '6px 12px',
-              borderRadius: '6px',
-              fontSize: '0.78rem',
-              fontWeight: 600,
-              cursor: 'pointer',
-              background: periodFilter === 'all' ? '#2563eb' : 'var(--bg-input)',
-              color: periodFilter === 'all' ? '#fff' : 'var(--text-muted)',
-              border: periodFilter === 'all' ? '1px solid #3b82f6' : '1px solid var(--border-color)',
-              transition: 'all 0.15s'
-            }}
-          >
-            Semua ({combinedList.length})
-          </button>
-
-          {/* TOMBOL FILTER KHUSUS DRAFT MOTOR DITINGGAL */}
-          <button
-            type="button"
-            onClick={() => setPeriodFilter('drafts')}
-            style={{
-              padding: '6px 12px',
-              borderRadius: '6px',
-              fontSize: '0.78rem',
-              fontWeight: 700,
-              cursor: 'pointer',
-              background: periodFilter === 'drafts' ? '#f59e0b' : safeDrafts.length > 0 ? 'rgba(245, 158, 11, 0.15)' : 'var(--bg-input)',
-              color: periodFilter === 'drafts' ? '#000' : safeDrafts.length > 0 ? '#fbbf24' : 'var(--text-muted)',
-              border: periodFilter === 'drafts' ? '1px solid #f59e0b' : safeDrafts.length > 0 ? '1px solid rgba(245, 158, 11, 0.4)' : '1px solid var(--border-color)',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '4px',
-              transition: 'all 0.15s'
-            }}
-          >
-            <IoTimeOutline size={15} />
-            <span>Draft Motor ({safeDrafts.length})</span>
-          </button>
-
-          {/* TOMBOL FILTER KHUSUS PENGELUARAN BENGKEL */}
-          <button
-            type="button"
-            onClick={() => setPeriodFilter('expenses')}
-            style={{
-              padding: '6px 12px',
-              borderRadius: '6px',
-              fontSize: '0.78rem',
-              fontWeight: 700,
-              cursor: 'pointer',
-              background: periodFilter === 'expenses' ? '#ef4444' : expenseTransactions.length > 0 ? 'rgba(239, 68, 68, 0.15)' : 'var(--bg-input)',
-              color: periodFilter === 'expenses' ? '#fff' : expenseTransactions.length > 0 ? '#f87171' : 'var(--text-muted)',
-              border: periodFilter === 'expenses' ? '1px solid #ef4444' : expenseTransactions.length > 0 ? '1px solid rgba(239, 68, 68, 0.4)' : '1px solid var(--border-color)',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '4px',
-              transition: 'all 0.15s'
-            }}
-          >
-            <IoWalletOutline size={15} />
-            <span>Pengeluaran ({expenseTransactions.length})</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setPeriodFilter('today')}
-            style={{
-              padding: '6px 12px',
-              borderRadius: '6px',
-              fontSize: '0.78rem',
-              fontWeight: 600,
-              cursor: 'pointer',
-              background: periodFilter === 'today' ? '#2563eb' : 'var(--bg-input)',
-              color: periodFilter === 'today' ? '#fff' : 'var(--text-muted)',
-              border: periodFilter === 'today' ? '1px solid #3b82f6' : '1px solid var(--border-color)',
-              transition: 'all 0.15s'
-            }}
-          >
-            Hari Ini
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setPeriodFilter('month')}
-            style={{
-              padding: '6px 12px',
-              borderRadius: '6px',
-              fontSize: '0.78rem',
-              fontWeight: 600,
-              cursor: 'pointer',
-              background: periodFilter === 'month' ? '#10b981' : 'var(--bg-input)',
-              color: periodFilter === 'month' ? '#fff' : 'var(--text-muted)',
-              border: periodFilter === 'month' ? '1px solid #10b981' : '1px solid var(--border-color)',
-              transition: 'all 0.15s'
-            }}
-          >
-            Bulan Ini
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setPeriodFilter('year')}
-            style={{
-              padding: '6px 12px',
-              borderRadius: '6px',
-              fontSize: '0.78rem',
-              fontWeight: 600,
-              cursor: 'pointer',
-              background: periodFilter === 'year' ? '#8b5cf6' : 'var(--bg-input)',
-              color: periodFilter === 'year' ? '#fff' : 'var(--text-muted)',
-              border: periodFilter === 'year' ? '1px solid #8b5cf6' : '1px solid var(--border-color)',
-              transition: 'all 0.15s'
-            }}
-          >
-            Tahun Ini
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setPeriodFilter('custom_date')}
-            style={{
-              padding: '6px 12px',
-              borderRadius: '6px',
-              fontSize: '0.78rem',
-              fontWeight: 600,
-              cursor: 'pointer',
-              background: periodFilter === 'custom_date' ? '#f59e0b' : 'var(--bg-input)',
-              color: periodFilter === 'custom_date' ? '#fff' : 'var(--text-muted)',
-              border: periodFilter === 'custom_date' ? '1px solid #f59e0b' : '1px solid var(--border-color)',
-              transition: 'all 0.15s'
-            }}
-          >
-            Pilih Tanggal
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setPeriodFilter('custom_month')}
-            style={{
-              padding: '6px 12px',
-              borderRadius: '6px',
-              fontSize: '0.78rem',
-              fontWeight: 600,
-              cursor: 'pointer',
-              background: periodFilter === 'custom_month' ? '#06b6d4' : 'var(--bg-input)',
-              color: periodFilter === 'custom_month' ? '#fff' : 'var(--text-muted)',
-              border: periodFilter === 'custom_month' ? '1px solid #06b6d4' : '1px solid var(--border-color)',
-              transition: 'all 0.15s'
-            }}
-          >
-            Pilih Bulan
-          </button>
-
-          {/* DATE PICKER */}
-          {periodFilter === 'custom_date' && (
-            <input
-              type="date"
-              value={customDate}
-              onChange={(e) => setCustomDate(e.target.value)}
-              style={{
-                padding: '4px 8px',
-                borderRadius: '6px',
-                background: 'var(--bg-card)',
-                border: '1px solid #f59e0b',
-                color: 'var(--text-main)',
-                fontSize: '0.78rem',
-                outline: 'none',
-              }}
-            />
-          )}
-
-          {/* MONTH PICKER */}
-          {periodFilter === 'custom_month' && (
-            <input
-              type="month"
-              value={customMonth}
-              onChange={(e) => setCustomMonth(e.target.value)}
-              style={{
-                padding: '4px 8px',
-                borderRadius: '6px',
-                background: 'var(--bg-card)',
-                border: '1px solid #06b6d4',
-                color: 'var(--text-main)',
-                fontSize: '0.78rem',
-                outline: 'none',
-              }}
-            />
-          )}
-
-          {/* REFRESH DATA */}
-          <button
-            type="button"
-            onClick={fetchTransactions}
-            title="Muat ulang data transaksi dan draft"
-            style={{
-              padding: '6px',
-              borderRadius: '6px',
-              background: 'transparent',
-              color: 'var(--text-muted)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              marginLeft: '4px',
-              cursor: 'pointer'
-            }}
-          >
-            <IoRefreshOutline size={16} />
-          </button>
-
-          {/* TOMBOL CATAT PENGELUARAN */}
-          <button
-            type="button"
-            onClick={() => setShowExpenseModal(true)}
-            style={{
-              padding: '6px 14px',
-              borderRadius: '6px',
-              fontSize: '0.78rem',
-              fontWeight: 700,
-              cursor: 'pointer',
-              background: '#ef4444',
-              color: '#fff',
-              border: 'none',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '5px',
-              boxShadow: '0 2px 8px rgba(239, 68, 68, 0.35)',
-              marginLeft: isSuperAdmin ? '4px' : 'auto'
-            }}
-            title="Catat pengeluaran makan minum mekanik atau belanja kebutuhan bengkel"
-          >
-            <IoWalletOutline size={16} /> + Catat Pengeluaran
-          </button>
-
-          {/* RESET OMZET (KHUSUS OWNER) */}
-          {isSuperAdmin && (
             <button
               type="button"
-              onClick={() => setShowResetModal(true)}
+              onClick={() => setPeriodFilter('all')}
+              style={{
+                padding: '6px 12px',
+                borderRadius: '6px',
+                fontSize: '0.78rem',
+                fontWeight: 600,
+                cursor: 'pointer',
+                background: periodFilter === 'all' ? '#2563eb' : 'var(--bg-input)',
+                color: periodFilter === 'all' ? '#fff' : 'var(--text-muted)',
+                border: periodFilter === 'all' ? '1px solid #3b82f6' : '1px solid var(--border-color)',
+                transition: 'all 0.15s'
+              }}
+            >
+              Semua Waktu
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setPeriodFilter('today')}
+              style={{
+                padding: '6px 12px',
+                borderRadius: '6px',
+                fontSize: '0.78rem',
+                fontWeight: 600,
+                cursor: 'pointer',
+                background: periodFilter === 'today' ? '#2563eb' : 'var(--bg-input)',
+                color: periodFilter === 'today' ? '#fff' : 'var(--text-muted)',
+                border: periodFilter === 'today' ? '1px solid #3b82f6' : '1px solid var(--border-color)',
+                transition: 'all 0.15s'
+              }}
+            >
+              Hari Ini
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setPeriodFilter('month')}
+              style={{
+                padding: '6px 12px',
+                borderRadius: '6px',
+                fontSize: '0.78rem',
+                fontWeight: 600,
+                cursor: 'pointer',
+                background: periodFilter === 'month' ? '#10b981' : 'var(--bg-input)',
+                color: periodFilter === 'month' ? '#fff' : 'var(--text-muted)',
+                border: periodFilter === 'month' ? '1px solid #10b981' : '1px solid var(--border-color)',
+                transition: 'all 0.15s'
+              }}
+            >
+              Bulan Ini
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setPeriodFilter('year')}
+              style={{
+                padding: '6px 12px',
+                borderRadius: '6px',
+                fontSize: '0.78rem',
+                fontWeight: 600,
+                cursor: 'pointer',
+                background: periodFilter === 'year' ? '#8b5cf6' : 'var(--bg-input)',
+                color: periodFilter === 'year' ? '#fff' : 'var(--text-muted)',
+                border: periodFilter === 'year' ? '1px solid #8b5cf6' : '1px solid var(--border-color)',
+                transition: 'all 0.15s'
+              }}
+            >
+              Tahun Ini
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setPeriodFilter('custom_date')}
+              style={{
+                padding: '6px 12px',
+                borderRadius: '6px',
+                fontSize: '0.78rem',
+                fontWeight: 600,
+                cursor: 'pointer',
+                background: periodFilter === 'custom_date' ? '#f59e0b' : 'var(--bg-input)',
+                color: periodFilter === 'custom_date' ? '#fff' : 'var(--text-muted)',
+                border: periodFilter === 'custom_date' ? '1px solid #f59e0b' : '1px solid var(--border-color)',
+                transition: 'all 0.15s'
+              }}
+            >
+              Pilih Tanggal
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setPeriodFilter('custom_month')}
+              style={{
+                padding: '6px 12px',
+                borderRadius: '6px',
+                fontSize: '0.78rem',
+                fontWeight: 600,
+                cursor: 'pointer',
+                background: periodFilter === 'custom_month' ? '#06b6d4' : 'var(--bg-input)',
+                color: periodFilter === 'custom_month' ? '#fff' : 'var(--text-muted)',
+                border: periodFilter === 'custom_month' ? '1px solid #06b6d4' : '1px solid var(--border-color)',
+                transition: 'all 0.15s'
+              }}
+            >
+              Pilih Bulan
+            </button>
+
+            {/* DATE PICKER */}
+            {periodFilter === 'custom_date' && (
+              <input
+                type="date"
+                value={customDate}
+                onChange={(e) => setCustomDate(e.target.value)}
+                style={{
+                  padding: '4px 8px',
+                  borderRadius: '6px',
+                  background: 'var(--bg-card)',
+                  border: '1px solid #f59e0b',
+                  color: 'var(--text-main)',
+                  fontSize: '0.78rem',
+                  outline: 'none',
+                }}
+              />
+            )}
+
+            {/* MONTH PICKER */}
+            {periodFilter === 'custom_month' && (
+              <input
+                type="month"
+                value={customMonth}
+                onChange={(e) => setCustomMonth(e.target.value)}
+                style={{
+                  padding: '4px 8px',
+                  borderRadius: '6px',
+                  background: 'var(--bg-card)',
+                  border: '1px solid #06b6d4',
+                  color: 'var(--text-main)',
+                  fontSize: '0.78rem',
+                  outline: 'none',
+                }}
+              />
+            )}
+
+            {/* REFRESH DATA */}
+            <button
+              type="button"
+              onClick={fetchTransactions}
+              title="Muat ulang data transaksi dan draft"
+              style={{
+                padding: '6px',
+                borderRadius: '6px',
+                background: 'transparent',
+                color: 'var(--text-muted)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                marginLeft: '4px',
+                cursor: 'pointer'
+              }}
+            >
+              <IoRefreshOutline size={16} />
+            </button>
+          </div>
+
+          {/* SEARCH BOX */}
+          <div style={{ position: 'relative', minWidth: '240px', flex: '1', maxWidth: '320px' }}>
+            <IoSearchOutline style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-dim)', fontSize: '1rem' }} />
+            <input
+              type="text"
+              className="form-input"
+              placeholder="Cari faktur, catatan pengeluaran, plat..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              style={{ paddingLeft: '32px', fontSize: '0.82rem', width: '100%' }}
+            />
+          </div>
+        </div>
+
+        {/* BARIS 2: FILTER JENIS CATATAN (BERLAKU PADA PERIODE AKTIF) + TOMBOL AKSI */}
+        <div style={{
+          display: 'flex',
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '0.65rem',
+          paddingTop: '0.65rem',
+          borderTop: '1px dashed rgba(255, 255, 255, 0.08)'
+        }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.4rem' }}>
+            <span style={{ fontSize: '0.8rem', color: 'var(--text-dim)', display: 'flex', alignItems: 'center', gap: '4px', marginRight: '4px' }}>
+              <IoFilterOutline /> Tampilkan:
+            </span>
+
+            <button
+              type="button"
+              onClick={() => setTypeFilter('all')}
+              style={{
+                padding: '6px 12px',
+                borderRadius: '6px',
+                fontSize: '0.78rem',
+                fontWeight: 600,
+                cursor: 'pointer',
+                background: typeFilter === 'all' ? '#2563eb' : 'var(--bg-input)',
+                color: typeFilter === 'all' ? '#fff' : 'var(--text-muted)',
+                border: typeFilter === 'all' ? '1px solid #3b82f6' : '1px solid var(--border-color)',
+                transition: 'all 0.15s'
+              }}
+            >
+              Semua ({timeFilteredTx.length})
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setTypeFilter('sales')}
+              style={{
+                padding: '6px 12px',
+                borderRadius: '6px',
+                fontSize: '0.78rem',
+                fontWeight: 600,
+                cursor: 'pointer',
+                background: typeFilter === 'sales' ? '#10b981' : 'var(--bg-input)',
+                color: typeFilter === 'sales' ? '#fff' : 'var(--text-muted)',
+                border: typeFilter === 'sales' ? '1px solid #10b981' : '1px solid var(--border-color)',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '4px',
+                transition: 'all 0.15s'
+              }}
+            >
+              <IoCashOutline size={15} />
+              <span>Penjualan ({timeFilteredSalesCount})</span>
+            </button>
+
+            {/* TOMBOL FILTER KHUSUS DRAFT MOTOR DITINGGAL */}
+            <button
+              type="button"
+              onClick={() => {
+                setTypeFilter('drafts');
+                if (periodFilter !== 'all' && timeFilteredDraftsCount === 0 && safeDrafts.length > 0) {
+                  setPeriodFilter('all');
+                }
+              }}
               style={{
                 padding: '6px 12px',
                 borderRadius: '6px',
                 fontSize: '0.78rem',
                 fontWeight: 700,
                 cursor: 'pointer',
-                background: 'rgba(239, 68, 68, 0.15)',
-                color: '#f87171',
-                border: '1px solid rgba(239, 68, 68, 0.35)',
+                background: typeFilter === 'drafts' ? '#f59e0b' : safeDrafts.length > 0 ? 'rgba(245, 158, 11, 0.15)' : 'var(--bg-input)',
+                color: typeFilter === 'drafts' ? '#000' : safeDrafts.length > 0 ? '#fbbf24' : 'var(--text-muted)',
+                border: typeFilter === 'drafts' ? '1px solid #f59e0b' : safeDrafts.length > 0 ? '1px solid rgba(245, 158, 11, 0.4)' : '1px solid var(--border-color)',
                 display: 'inline-flex',
                 alignItems: 'center',
                 gap: '4px',
-                marginLeft: 'auto'
+                transition: 'all 0.15s'
               }}
-              title="Khusus Owner: Hapus seluruh riwayat dan reset total omzet ke Rp 0"
             >
-              <IoTrashBinOutline size={15} /> Reset Omzet
+              <IoTimeOutline size={15} />
+              <span>Draft Motor ({periodFilter === 'all' ? safeDrafts.length : timeFilteredDraftsCount})</span>
             </button>
-          )}
-        </div>
 
-        {/* SEARCH BOX */}
-        <div style={{ position: 'relative', minWidth: '260px', flex: '1', maxWidth: '340px' }}>
-          <IoSearchOutline style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-dim)', fontSize: '1rem' }} />
-          <input
-            type="text"
-            className="form-input"
-            placeholder="Cari no faktur, draft, plat motor..."
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            style={{ paddingLeft: '32px', fontSize: '0.82rem', width: '100%' }}
-          />
+            {/* TOMBOL FILTER KHUSUS PENGELUARAN BENGKEL (Selaras dengan periode Hari Ini / Bulan Ini / dst) */}
+            <button
+              type="button"
+              onClick={() => setTypeFilter('expenses')}
+              style={{
+                padding: '6px 12px',
+                borderRadius: '6px',
+                fontSize: '0.78rem',
+                fontWeight: 700,
+                cursor: 'pointer',
+                background: typeFilter === 'expenses' ? '#ef4444' : timeFilteredExpensesCount > 0 ? 'rgba(239, 68, 68, 0.15)' : 'var(--bg-input)',
+                color: typeFilter === 'expenses' ? '#fff' : timeFilteredExpensesCount > 0 ? '#f87171' : 'var(--text-muted)',
+                border: typeFilter === 'expenses' ? '1px solid #ef4444' : timeFilteredExpensesCount > 0 ? '1px solid rgba(239, 68, 68, 0.4)' : '1px solid var(--border-color)',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '4px',
+                transition: 'all 0.15s'
+              }}
+              title="Tampilkan daftar pengeluaran sesuai periode yang dipilih (Hari Ini, Bulan Ini, Tahun Ini, dll)"
+            >
+              <IoWalletOutline size={15} />
+              <span>Pengeluaran ({timeFilteredExpensesCount})</span>
+            </button>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+            {/* TOMBOL CATAT PENGELUARAN */}
+            <button
+              type="button"
+              onClick={() => setShowExpenseModal(true)}
+              style={{
+                padding: '6px 14px',
+                borderRadius: '6px',
+                fontSize: '0.78rem',
+                fontWeight: 700,
+                cursor: 'pointer',
+                background: '#ef4444',
+                color: '#fff',
+                border: 'none',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '5px',
+                boxShadow: '0 2px 8px rgba(239, 68, 68, 0.35)',
+              }}
+              title="Catat pengeluaran makan minum mekanik atau belanja kebutuhan bengkel"
+            >
+              <IoWalletOutline size={16} /> + Catat Pengeluaran
+            </button>
+
+            {/* RESET OMZET (KHUSUS OWNER) */}
+            {isSuperAdmin && (
+              <button
+                type="button"
+                onClick={() => setShowResetModal(true)}
+                style={{
+                  padding: '6px 12px',
+                  borderRadius: '6px',
+                  fontSize: '0.78rem',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  background: 'rgba(239, 68, 68, 0.15)',
+                  color: '#f87171',
+                  border: '1px solid rgba(239, 68, 68, 0.35)',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                }}
+                title="Khusus Owner: Hapus seluruh riwayat dan reset total omzet ke Rp 0"
+              >
+                <IoTrashBinOutline size={15} /> Reset Omzet
+              </button>
+            )}
+          </div>
         </div>
       </div>
 
@@ -1202,12 +1331,14 @@ export const TransactionsView = ({ onNavigateToPos }) => {
                     Tidak ada catatan ditemukan
                   </div>
                   <div style={{ fontSize: '0.8rem', marginBottom: '1rem' }}>
-                    {search ? `Tidak ada catatan yang cocok dengan kata kunci "${search}"` : `Belum ada data pada filter ${getPeriodLabel()}`}
+                    {search
+                      ? `Tidak ada catatan yang cocok dengan kata kunci "${search}"`
+                      : `Belum ada data pada filter ${getPeriodLabel()}${typeFilter !== 'all' ? ` • ${getTypeLabel()}` : ''}`}
                   </div>
-                  {periodFilter !== 'all' && (
+                  {(periodFilter !== 'all' || typeFilter !== 'all' || search) && (
                     <button
                       type="button"
-                      onClick={() => { setPeriodFilter('all'); setSearch(''); }}
+                      onClick={() => { setPeriodFilter('all'); setTypeFilter('all'); setSearch(''); }}
                       style={{
                         padding: '6px 14px',
                         background: '#2563eb',

@@ -102,12 +102,18 @@ export const ExpenseModal = ({ onClose, onSuccess }) => {
 
     try {
       setLoading(true);
+      const now = new Date();
+      const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+      const resolvedDate = !expenseDate || expenseDate === todayStr
+        ? now.toISOString()
+        : new Date(`${expenseDate}T12:00:00`).toISOString();
+
       const payload = {
         category: selectedCategory,
         amount: numAmount,
         description: description.trim() || selectedCategory,
         payment_method: paymentMethod,
-        date: expenseDate ? new Date(expenseDate).toISOString() : undefined,
+        date: resolvedDate,
       };
 
       const res = await api.post('/transactions/expenses', payload);
